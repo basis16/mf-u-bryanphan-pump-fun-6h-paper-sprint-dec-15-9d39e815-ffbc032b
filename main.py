@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Paper-trading bot for the agent-fun/replay/v2 pump.fun bonding-curve replay.
 
-Strategy (deterministic, stdlib only, no clock / randomness / network):
-  * Momentum sleeve: mature curves (>= 400 slots old) whose last 40 slots show
-    broad, accelerating net buy flow and a price near its window high are bought
-    small (0.06 SOL) and pyramided in 0.22 SOL steps, only into strength, up to
-    ~1.8 SOL. Exits: -18% stop, 22% trailing stop once up 8%, flow-fade exit,
-    and a time stop. Fresh launches are ignored: they are mostly bundled dumps.
-  * Reversion sleeve: strong curves (>= 20 SOL real reserve) that fell 28-45%
-    from their ~2500-slot high while buyers step back in get a smaller position
-    (max 0.9 SOL), sold at +18%, stopped at -10%, or after 700 slots.
+Strategy (deterministic, stdlib only, no clock / randomness / network),
+capital-preservation first: on a tape where most curves bleed fees, the bot
+trades rarely and tiny, and only on exceptional broad flow.
+  * Momentum sleeve: mature curves (>= 1000 slots old, 10-50 SOL real
+    reserve) whose last 40 slots show at least 6 SOL of net buy flow from at
+    least 12 distinct buyers (no wallet over 40% of buy flow), a 15-35% price
+    rise near the window high, and non-decaying flow get one fixed 0.02 SOL
+    buy (no pyramiding beyond topping up a cap-limited first fill), at most
+    2 open, one entry per coin ever. Exits are fast: -5% stop, 3% trailing
+    stop once up 3%, flow-fade exit, 120-slot time stop.
   * Guardrail probes: until 24 distinct coins have completed a >= 0.01 SOL
-    round trip, a 0.02 SOL probe on a liquid, mildly bid curve is bought and
+    round trip, a 0.015 SOL probe on a liquid, mildly bid curve is bought and
     sold as soon as it lands, at most one per 250 slots. This keeps the run
     above the 20-coin minimum bar for a few hundredths of a SOL in fees.
 
@@ -28,50 +29,37 @@ SOL = 1_000_000_000
 FEE_KEEP = 0.9875  # 1 - (95 + 30) bps curve fees, for liquidation estimates
 
 # --- momentum parameters ---
-MOM_MIN_AGE = 400          # slots since CreateEvent
+MOM_MIN_AGE = 1000 # slots since CreateEvent
 MOM_WINDOW = 40            # entry tape window, slots
-MOM_MIN_NET = 0.8          # net buy SOL in window
-MOM_MIN_BUYS = 4
-MOM_MIN_BUYERS = 4
-MOM_MIN_UP = 0.04          # price rise over window
-MOM_MAX_UP = 1.20          # already ran too far in one window: skip
-MOM_NEAR_HIGH = 0.93       # price >= this share of window high
-MOM_MAX_BUYER_SHARE = 0.65
-MOM_MIN_REAL = 3.0         # SOL of real reserve at entry
-MOM_MAX_REAL = 70.0
-MOM_INITIAL = 0.06         # SOL, first buy
-MOM_ADD = 0.22             # SOL per pyramid step
-MOM_MAX_STAKE = 1.8        # SOL per position
+MOM_MIN_NET = 6.0 # net buy SOL in window
+MOM_MIN_BUYS = 12 
+MOM_MIN_BUYERS = 12 
+MOM_MIN_UP = 0.15 # price rise over window
+MOM_MAX_UP = 0.35 # already ran too far in one window: skip
+MOM_NEAR_HIGH = 0.95 # price >= this share of window high
+MOM_MAX_BUYER_SHARE = 0.40 
+MOM_MIN_REAL = 10.0 # SOL of real reserve at entry
+MOM_MAX_REAL = 50.0 
+MOM_INITIAL = 0.02 # SOL, first buy
+MOM_ADD = 0.02 # SOL per pyramid step
+MOM_MAX_STAKE = 0.02 # SOL per position
 MOM_ADD_GAP = 3            # slots between adds
-MOM_STOP = 0.18
-MOM_TRAIL = 0.22
-MOM_TRAIL_ARM = 0.08
-MOM_MAX_HOLD = 1200        # slots (~8 min)
-MOM_HOLD_EXTEND = 3000     # time stop while up >= 25%
-MOM_FADE_NET = -0.5        # net SOL over last 20 slots triggers fade exit
-
-# --- reversion parameters ---
-REV_HIGH_WINDOW = 2500
-REV_DD_MIN = 0.28
-REV_DD_MAX = 0.45
-REV_MIN_REAL = 20.0
-REV_INITIAL = 0.15
-REV_ADD = 0.25
-REV_MAX_STAKE = 0.9
-REV_TAKE_PROFIT = 0.18
-REV_STOP = 0.10
-REV_MAX_HOLD = 700
-REV_MAX_OPEN = 2
+MOM_STOP = 0.05 
+MOM_TRAIL = 0.03 
+MOM_TRAIL_ARM = 0.03 
+MOM_MAX_HOLD = 120 # slots (~8 min)
+MOM_HOLD_EXTEND = 800 # time stop while up >= 25%
+MOM_FADE_NET = -0.2 # net SOL over last 20 slots triggers fade exit
 
 # --- shared risk / guardrail parameters ---
-MAX_MAIN = 4               # of caps.max_open_positions (5); 1 slot for probes
-MAX_EXPOSURE = 6.5         # SOL at cost across open positions
-COOLDOWN = 200             # slots before re-entering an exited coin
-MAX_ENTRIES_PER_MINT = 2
+MAX_MAIN = 2 # of caps.max_open_positions (5); 1 slot for probes
+MAX_EXPOSURE = 0.10 # SOL at cost across open positions
+COOLDOWN = 2000 # slots before re-entering an exited coin
+MAX_ENTRIES_PER_MINT = 1 
 BUY_SLIPPAGE_BPS = 1500
 SELL_SLIPPAGE_BPS = 10_000
 MIN_BUY = 15_000_000       # 0.015 SOL: above the 0.01 round-trip bar
-PROBE_SOL = 0.02
+PROBE_SOL = 0.015 
 PROBE_TARGET_COINS = 24
 PROBE_GAP = 250            # slots between probes
 PROBE_MIN_REAL = 10.0
@@ -112,7 +100,7 @@ class Position:
                  "max_stake")
 
     def __init__(self, kind, slot, price, max_stake):
-        self.kind = kind                # "mom" | "rev" | "probe"
+        self.kind = kind                # "mom" | "probe"
         self.entry_slot = slot
         self.committed = 0              # lamports sent in buys (filled or not)
         self.last_buy_slot = slot
@@ -344,37 +332,6 @@ class Bot:
             return 0.0
         return net * (1.0 + 0.15 * buyers) * (1.0 + min(up, 0.6))
 
-    def reversion_score(self, curve):
-        if curve.complete or curve.created_slot is None:
-            return 0.0
-        if self.slot - curve.created_slot < MOM_MIN_AGE:
-            return 0.0
-        real = curve.real_q / SOL
-        if real < REV_MIN_REAL:
-            return 0.0
-        since = self.slot - REV_HIGH_WINDOW
-        high = 0.0
-        recent = []
-        for slot, is_buy, sol, _user, price in curve.tape:
-            if slot < since:
-                continue
-            if price > high:
-                high = price
-            recent.append((is_buy, sol))
-        if high <= 0 or curve.price <= 0:
-            return 0.0
-        drawdown = 1.0 - curve.price / high
-        if not (REV_DD_MIN <= drawdown <= REV_DD_MAX):
-            return 0.0
-        last = recent[-6:]
-        if not last or not last[-1][0]:
-            return 0.0
-        if sum(1 for is_buy, _ in last if is_buy) < 3:
-            return 0.0
-        if sum(sol if is_buy else -sol for is_buy, sol in last) < 0:
-            return 0.0
-        return drawdown * min(real, 60.0)
-
     # ---------- order plumbing ----------
     def _order(self, orders, side, mint, amount, slippage):
         cid = "o%d" % self._next_id
@@ -450,24 +407,20 @@ class Bot:
                 reason = mint not in self.pending_mints
             elif cost > 0:
                 ratio = value / cost
-                if meta.kind == "rev":
-                    reason = (ratio >= 1.0 + REV_TAKE_PROFIT or ratio <= 1.0 - REV_STOP
-                              or held >= REV_MAX_HOLD)
-                else:
-                    if ratio <= 1.0 - MOM_STOP:
-                        reason = True
-                    elif (meta.peak_value >= cost * (1.0 + MOM_TRAIL_ARM)
-                          and value <= meta.peak_value * (1.0 - MOM_TRAIL)):
-                        reason = True
-                    elif held >= (MOM_HOLD_EXTEND if ratio >= 1.25 else MOM_MAX_HOLD):
-                        reason = True
-                    elif (curve is not None and ratio < 1.05
-                          and self.net_flow(curve, 20) < MOM_FADE_NET):
-                        reason = True
+                if ratio <= 1.0 - MOM_STOP:
+                    reason = True
+                elif (meta.peak_value >= cost * (1.0 + MOM_TRAIL_ARM)
+                      and value <= meta.peak_value * (1.0 - MOM_TRAIL)):
+                    reason = True
+                elif held >= (MOM_HOLD_EXTEND if ratio >= 1.25 else MOM_MAX_HOLD):
+                    reason = True
+                elif (curve is not None and ratio < 1.05
+                      and self.net_flow(curve, 20) < MOM_FADE_NET):
+                    reason = True
             if reason and curve is not None and not curve.complete:
                 self._sell_all(orders, mint)
 
-        # 2) pyramid adds into strength (momentum) / band adds (reversion)
+        # 2) top-up only: a cap-limited first fill may be completed into strength
         for mint in sorted(self.holdings):
             meta = self.meta.get(mint)
             curve = self.curves.get(mint)
@@ -484,27 +437,19 @@ class Bot:
                 continue
             cost = self.holdings[mint][1] / SOL
             value = self.liquidation_sol(mint)
-            if meta.kind == "mom":
-                if curve.price < meta.last_buy_price * 1.01:
-                    continue
-                if cost > 0 and value < cost * 0.98:
-                    continue
-                if self.net_flow(curve, MOM_WINDOW) < 0.3:
-                    continue
-                step = MOM_ADD
-            else:
-                if meta.entry_price <= 0 or curve.price > meta.entry_price * 1.05:
-                    continue
-                if cost > 0 and value < cost * (1.0 - REV_STOP / 2):
-                    continue
-                step = REV_ADD
+            if curve.price < meta.last_buy_price * 1.01:
+                continue
+            if cost > 0 and value < cost * 0.98:
+                continue
+            if self.net_flow(curve, MOM_WINDOW) < 0.3:
+                continue
+            step = MOM_ADD
             want = min(step, meta.max_stake - committed_sol)
             spent = self._buy(orders, curve, want, free)
             free -= spent
 
-        # 3) new entries, best signal first; momentum before reversion
-        main_open = sum(1 for m in self.meta.values() if m.kind in ("mom", "rev"))
-        rev_open = sum(1 for m in self.meta.values() if m.kind == "rev")
+        # 3) new entries, best signal first
+        main_open = sum(1 for m in self.meta.values() if m.kind == "mom")
         candidates = []
         seen = set()
         for mint in traded:
@@ -521,11 +466,6 @@ class Bot:
             score = self.momentum_score(curve)
             if score > 0:
                 candidates.append((0, -score, mint, "mom"))
-                continue
-            if rev_open < REV_MAX_OPEN:
-                score = self.reversion_score(curve)
-                if score > 0:
-                    candidates.append((1, -score, mint, "rev"))
         candidates.sort()
         for _rank, _neg_score, mint, kind in candidates:
             if main_open >= MAX_MAIN or self.committed_count() >= self.max_open:
@@ -533,10 +473,7 @@ class Bot:
             if self.exposure_sol() >= MAX_EXPOSURE or len(orders) >= self.max_orders:
                 break
             curve = self.curves[mint]
-            if kind == "mom":
-                initial, max_stake = MOM_INITIAL, MOM_MAX_STAKE
-            else:
-                initial, max_stake = REV_INITIAL, REV_MAX_STAKE
+            initial, max_stake = MOM_INITIAL, MOM_MAX_STAKE
             self.meta[mint] = Position(kind, self.slot, curve.price, max_stake)
             spent = self._buy(orders, curve, initial, free)
             if spent == 0:
@@ -545,8 +482,6 @@ class Bot:
             free -= spent
             self.entries[mint] = self.entries.get(mint, 0) + 1
             main_open += 1
-            if kind == "rev":
-                rev_open += 1
 
         # 4) guardrail probe: cheap round trip on a fresh liquid coin
         in_flight = {m for m, meta in self.meta.items() if meta.kind == "probe"}

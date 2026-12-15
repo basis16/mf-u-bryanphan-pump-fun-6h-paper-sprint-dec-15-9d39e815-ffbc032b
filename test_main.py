@@ -51,11 +51,12 @@ def momentum_bot():
     bot = main.Bot(hello())
     bot.apply_batch(batch(0, 1000, [create(MINT, 0)]))
     events = []
-    # 8 buys from 8 wallets over slots 1470..1495, price rising 30->36 vq
-    for i in range(8):
-        slot = 1470 + i * 3
-        vq = int((30 + i * 0.8) * main.SOL)
-        events.append(trade(MINT, slot, True, main.SOL // 5, vq, 10 ** 15,
+    # 14 growing buys from 14 wallets over slots 1462..1488 (~8.8 SOL net,
+    # non-decaying flow), price rising 30 -> ~35 vq (+17%)
+    for i in range(14):
+        slot = 1462 + i * 2
+        vq = int((30 + i * 0.38) * main.SOL)
+        events.append(trade(MINT, slot, True, int((0.3 + i * 0.05) * main.SOL), vq, 10 ** 15,
                             12 * main.SOL, user=chr(ord("D") + i) * 32))
     traded = bot.apply_batch(batch(1, 1500, events))
     return bot, traded
@@ -67,7 +68,7 @@ class SignalTests(unittest.TestCase):
         orders = bot.decide(traded)
         buys = [o for o in orders if o["side"] == "buy" and o["mint"] == MINT]
         self.assertEqual(len(buys), 1)
-        self.assertEqual(int(buys[0]["quote_lamports"]), int(0.06 * main.SOL))
+        self.assertEqual(int(buys[0]["quote_lamports"]), int(main.MOM_INITIAL * main.SOL))
         self.assertEqual(bot.meta[MINT].kind, "mom")
 
     def test_fresh_curve_is_ignored(self):
@@ -91,11 +92,10 @@ class SignalTests(unittest.TestCase):
 
     def test_buy_never_exceeds_one_percent_cap(self):
         bot, traded = momentum_bot()
-        bot.curves[MINT].real_q = 4 * main.SOL  # cap = 0.04 SOL * 0.97
-        orders = bot.decide(traded)
+        orders = bot.decide(traded)  # real reserve 12 SOL: cap = 0.12 * 0.97
         for order in orders:
             if order["side"] == "buy":
-                self.assertLessEqual(int(order["quote_lamports"]), 40_000_000)
+                self.assertLessEqual(int(order["quote_lamports"]), 116_400_000)
 
 
 class ExitTests(unittest.TestCase):
@@ -137,20 +137,20 @@ class ProbeTests(unittest.TestCase):
         orders = bot.decide(traded)
         probes = [o for o in orders if o["mint"] == MINT2 and o["side"] == "buy"]
         self.assertEqual(len(probes), 1)
-        self.assertEqual(int(probes[0]["quote_lamports"]), 20_000_000)
+        self.assertEqual(int(probes[0]["quote_lamports"]), 15_000_000)
         # buy lands; next batch must sell the whole probe
         fill = {"client_id": probes[0]["client_id"], "mint": MINT2, "side": "buy",
-                "status": "filled", "quote_lamports": "20000000",
+                "status": "filled", "quote_lamports": "15000000",
                 "token_amount": "500000000000"}
         pos = {"mint": MINT2, "token_amount": "500000000000",
-               "cost_lamports": "20000000"}
+               "cost_lamports": "15000000"}
         traded = bot.apply_batch(batch(2, 1503, [], fills=[fill], positions=[pos]))
         orders = bot.decide(traded)
         sells = [o for o in orders if o["mint"] == MINT2 and o["side"] == "sell"]
         self.assertEqual(len(sells), 1)
         # sell lands: the coin now counts toward the 20-coin guardrail
         fill = {"client_id": sells[0]["client_id"], "mint": MINT2, "side": "sell",
-                "status": "filled", "quote_lamports": "19000000",
+                "status": "filled", "quote_lamports": "14000000",
                 "token_amount": "500000000000"}
         bot.apply_batch(batch(3, 1506, [], fills=[fill], positions=[]))
         self.assertIn(MINT2, bot.round_tripped)
